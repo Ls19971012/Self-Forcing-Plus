@@ -1,9 +1,10 @@
-from pipeline import SelfForcingTrainingPipeline
+from pipeline import SelfForcingTrainingPipeline, BidirectionalTrainingT2IPipeline
 import torch.nn.functional as F
-from typing import Optional, Tuple
+from typing import Optional, Tuple, List
 import torch
 
-from model.base import SelfForcingModel
+from model.base import SelfForcingModel, SelfForcingT2IModel
+from diffusers import QwenImagePipeline
 
 
 class DMD(SelfForcingModel):
@@ -349,6 +350,311 @@ class DMD(SelfForcingModel):
             noise_pred=pred_fake_noise,
             alphas_cumprod=self.scheduler.alphas_cumprod,
             timestep=critic_timestep.flatten(0, 1),
+            flow_pred=flow_pred
+        )
+
+        # Step 5: Debugging Log
+        critic_log_dict = {
+            "critic_timestep": critic_timestep.detach()
+        }
+
+        return denoising_loss, critic_log_dict
+
+
+class DMDT2I(SelfForcingT2IModel):
+    def __init__(self, args, device):
+        super().__init__(args, device)
+        if args.gradient_checkpointing:
+            self.generator.enable_gradient_checkpointing()
+            self.fake_score.enable_gradient_checkpointing()
+
+        # this will be init later with fsdp-wrapped modules
+        self.inference_pipeline: BidirectionalTrainingT2IPipeline = None
+
+        # Step 2: Initialize all dmd hyperparameters
+        self.num_train_timestep = args.num_train_timestep
+        self.min_step = int(0.02 * self.num_train_timestep)
+        self.max_step = int(0.98 * self.num_train_timestep)
+        if hasattr(args, "real_guidance_scale"):
+            self.real_guidance_scale = args.real_guidance_scale
+            self.fake_guidance_scale = args.fake_guidance_scale
+        else:
+            self.real_guidance_scale = args.guidance_scale
+            self.fake_guidance_scale = 0.0
+        self.timestep_shift = getattr(args, "timestep_shift", 1.0)
+        self.ts_schedule = getattr(args, "ts_schedule", True)
+        self.ts_schedule_max = getattr(args, "ts_schedule_max", False)
+        self.min_score_timestep = getattr(args, "min_score_timestep", 0)
+
+        if getattr(self.scheduler, "alphas_cumprod", None) is not None:
+            self.scheduler.alphas_cumprod = self.scheduler.alphas_cumprod.to(device)
+        else:
+            self.scheduler.alphas_cumprod = None
+
+    def _compute_kl_grad(
+            self,
+            noisy_image_or_video: torch.Tensor, # [b, 16, 1, h//8, w//8]
+            estimated_clean_image_or_video: torch.Tensor, # [b, 16, 1, h//8, w//8]
+            timestep: torch.Tensor, # [b]
+            conditional_dict: dict,
+            unconditional_dict: dict,
+            normalization: bool = True,
+    ) -> Tuple[torch.Tensor, dict]:
+
+        batch_size, _16, _1, _h, _w = noisy_image_or_video.shape
+
+        # Step 1: Compute the fake score [b, 16, 1, h//8, w//8]
+        _, pred_fake_image_cond = self.fake_score(
+            noisy_image_or_video=noisy_image_or_video,
+            conditional_dict=conditional_dict,
+            timestep=timestep,
+        )
+
+        pred_fake_image_cond = QwenImagePipeline._pack_latents(
+            pred_fake_image_cond,
+            batch_size,
+            _16,
+            _h,
+            _w,
+        )
+
+        if self.fake_guidance_scale != 0.0:
+            _, pred_fake_image_uncond = self.fake_score(
+                noisy_image_or_video=noisy_image_or_video,
+                conditional_dict=unconditional_dict,
+                timestep=timestep,
+            )
+
+            pred_fake_image_uncond = QwenImagePipeline._pack_latents(
+                pred_fake_image_uncond,
+                batch_size,
+                _16,
+                _h,
+                _w,
+            )
+
+            comb_pred_fake_image = pred_fake_image_uncond + self.fake_guidance_scale * (
+                    pred_fake_image_cond - pred_fake_image_uncond)
+            pred_fake_image_cond_norm = torch.norm(pred_fake_image_cond, dim=-1, keepdim=True)
+            comb_pred_fake_image_norm = torch.norm(comb_pred_fake_image, dim=-1, keepdim=True)
+            pred_fake_image = pred_fake_image_cond * (pred_fake_image_cond_norm / (comb_pred_fake_image_norm + 1e-7))
+
+        else:
+            pred_fake_image = pred_fake_image_cond
+        
+        pred_fake_image = QwenImagePipeline._unpack_latents(
+            pred_fake_image,
+            _h * 8,
+            _w * 8,
+            8
+        )
+
+        # Step 2: Compute the real score
+        # We compute the conditional and unconditional prediction
+        # and add them together to achieve cfg (https://arxiv.org/abs/2207.12598)
+        _, pred_real_image_cond = self.real_score(
+            noisy_image_or_video=noisy_image_or_video,
+            conditional_dict=conditional_dict,
+            timestep=timestep,
+        )
+
+        pred_real_image_cond = QwenImagePipeline._pack_latents(
+            pred_real_image_cond,
+            batch_size,
+            _16,
+            _h,
+            _w,
+        )
+
+        _, pred_real_image_uncond = self.real_score(
+            noisy_image_or_video=noisy_image_or_video,
+            conditional_dict=unconditional_dict,
+            timestep=timestep,
+        )
+
+        pred_real_image_uncond = QwenImagePipeline._pack_latents(
+            pred_real_image_uncond,
+            batch_size,
+            _16,
+            _h,
+            _w,
+        )
+
+        comb_pred_real_image = pred_real_image_uncond + self.real_guidance_scale * (
+                    pred_real_image_cond - pred_real_image_uncond)
+        pred_real_image_cond_norm = torch.norm(pred_real_image_cond, dim=-1, keepdim=True)
+        comb_pred_real_image_norm = torch.norm(comb_pred_real_image, dim=-1, keepdim=True)
+        pred_real_image = pred_real_image_cond * (pred_real_image_cond_norm / (comb_pred_real_image_norm + 1e-7))
+
+        pred_real_image = QwenImagePipeline._unpack_latents(
+            pred_real_image,
+            _h * 8,
+            _w * 8,
+            8
+        )
+
+        # Step 3: Compute the DMD gradient (DMD paper eq. 7).
+        grad = (pred_fake_image - pred_real_image)
+
+        # TODO: Change the normalizer for causal teacher
+        if normalization:
+            # Step 4: Gradient normalization (DMD paper eq. 8).
+            p_real = (estimated_clean_image_or_video - pred_real_image)
+            normalizer = torch.abs(p_real).mean(dim=[1, 2], keepdim=True)
+            grad = grad / normalizer
+        grad = torch.nan_to_num(grad)
+
+        return grad, {
+            "dmdtrain_gradient_norm": torch.mean(torch.abs(grad)).detach(),
+            "timestep": timestep.detach()
+        }
+
+    def compute_distribution_matching_loss(
+            self,
+            image_or_video: torch.Tensor, # [b, 16, 1, h//8, w//8]
+            conditional_dict: dict,
+            unconditional_dict: dict,
+            denoised_timestep_from: int = 0,
+            denoised_timestep_to: int = 0,
+    ) -> Tuple[torch.Tensor, dict]:
+
+        batch_size, _16, _1, _h, _w = image_or_video.shape
+        original_latent = image_or_video
+
+        with torch.no_grad():
+            # Step 1: Randomly sample timestep based on the given schedule and corresponding noise
+            min_timestep = denoised_timestep_to if self.ts_schedule and denoised_timestep_to is not None else self.min_score_timestep
+            max_timestep = denoised_timestep_from if self.ts_schedule_max and denoised_timestep_from is not None else self.num_train_timestep
+            timestep = self._get_timestep(
+                min_timestep,
+                max_timestep,
+                batch_size,
+            )
+
+            # TODO:should we change it to `timestep = self.scheduler.timesteps[timestep]`?
+            if self.timestep_shift > 1:
+                timestep = self.timestep_shift * \
+                           (timestep / 1000) / \
+                           (1 + (self.timestep_shift - 1) * (timestep / 1000)) * 1000
+            timestep = timestep.clamp(self.min_step, self.max_step)
+
+            noise = torch.randn_like(image_or_video)
+            noisy_latent = self.scheduler.add_noise(
+                image_or_video,
+                noise,
+                timestep
+            ).detach()
+
+            # Step 2: Compute the KL grad
+            grad, dmd_log_dict = self._compute_kl_grad(
+                noisy_image_or_video=noisy_latent,
+                estimated_clean_image_or_video=original_latent,
+                timestep=timestep,
+                conditional_dict=conditional_dict,
+                unconditional_dict=unconditional_dict,
+            )
+
+        dmd_loss = 0.5 * F.mse_loss(
+            original_latent.float(),
+            (original_latent.float() - grad.float()).detach(),
+            reduction='mean',
+        )
+        return dmd_loss, dmd_log_dict
+
+    def generator_loss(
+            self,
+            image_or_video_shape, # [b, 16, 1, h//8, w//8]
+            conditional_dict: dict,
+            unconditional_dict: dict,
+    ) -> Tuple[torch.Tensor, dict]:
+
+        # Step 1: Unroll generator to obtain fake videos
+        pred_image, denoised_timestep_from, denoised_timestep_to = self._run_generator(
+            image_or_video_shape=image_or_video_shape,
+            conditional_dict=conditional_dict,
+        )
+
+        # Step 2: Compute the DMD loss
+        dmd_loss, dmd_log_dict = self.compute_distribution_matching_loss(
+            image_or_video=pred_image,
+            conditional_dict=conditional_dict,
+            unconditional_dict=unconditional_dict,
+            denoised_timestep_from=denoised_timestep_from,
+            denoised_timestep_to=denoised_timestep_to,
+        )
+
+        del pred_image, denoised_timestep_from, denoised_timestep_to
+
+        return dmd_loss, dmd_log_dict
+
+    def critic_loss(
+            self,
+            image_or_video_shape, # [b, 16, 1, h//8, w//8]
+            conditional_dict: dict,
+            unconditional_dict: dict,
+    ) -> Tuple[torch.Tensor, dict]:
+
+        # Step 1: Run generator on backward simulated noisy input
+        with torch.no_grad():
+            generated_image, denoised_timestep_from, denoised_timestep_to = self._run_generator(
+                image_or_video_shape=image_or_video_shape,
+                conditional_dict=conditional_dict,
+            )
+
+        # Step 2: Compute the fake prediction
+        min_timestep = denoised_timestep_to if self.ts_schedule and denoised_timestep_to is not None else self.min_score_timestep
+        max_timestep = denoised_timestep_from if self.ts_schedule_max and denoised_timestep_from is not None else self.num_train_timestep
+        critic_timestep = self._get_timestep(
+            min_timestep,
+            max_timestep,
+            image_or_video_shape[0],
+        )
+
+        if self.timestep_shift > 1:
+            critic_timestep = self.timestep_shift * \
+                              (critic_timestep / 1000) / (
+                                      1 + (self.timestep_shift - 1) * (critic_timestep / 1000)) * 1000
+
+        critic_timestep = critic_timestep.clamp(self.min_step, self.max_step)
+
+        critic_noise = torch.randn_like(generated_image)
+        noisy_generated_image = self.scheduler.add_noise(
+            generated_image,
+            critic_noise,
+            critic_timestep
+        )
+
+        _, pred_fake_image = self.fake_score(
+            noisy_image_or_video=noisy_generated_image,
+            conditional_dict=conditional_dict,
+            timestep=critic_timestep,
+        )
+
+        # Step 3: Compute the denoising loss for the fake critic
+        if self.args.denoising_loss_type == "flow":
+            from utils.qwenimage_wrapper import QwenImageWrapper
+            flow_pred = QwenImageWrapper._convert_x0_to_flow_pred(
+                scheduler=self.scheduler,
+                x0_pred=pred_fake_image,
+                xt=noisy_generated_image,
+                timestep=critic_timestep,
+            )
+            pred_fake_noise = None
+        else:
+            flow_pred = None
+            pred_fake_noise = self.scheduler.convert_x0_to_noise(
+                x0=pred_fake_image,
+                xt=noisy_generated_image,
+                timestep=critic_timestep
+            )
+
+        denoising_loss = self.denoising_loss_func(
+            x=generated_image,
+            x_pred=pred_fake_image,
+            noise=critic_noise,
+            noise_pred=pred_fake_noise,
+            alphas_cumprod=self.scheduler.alphas_cumprod,
+            timestep=critic_timestep,
             flow_pred=flow_pred
         )
 
